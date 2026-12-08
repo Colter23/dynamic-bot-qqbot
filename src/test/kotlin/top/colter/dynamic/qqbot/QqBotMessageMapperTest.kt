@@ -85,7 +85,26 @@ class QqBotMessageMapperTest {
 
         val mediaItem = assertIs<QqBotSendPlanItem.Media>(plan.single())
         assertEquals(QQBOT_MEDIA_MSG_TYPE, mediaItem.request.msgType)
-        assertTrue(mediaItem.request.content.isNotBlank())
+        assertEquals("文字说明", mediaItem.request.content)
+    }
+
+    @Test
+    fun `同批次纯图片不追加占位空格`() {
+        val image = MediaRef(uri = "https://example.com/picture.png", kind = MediaKind.IMAGE)
+        val plan = QqBotMessageMapper.toSendPlan(
+            batches = listOf(
+                MessageBatch(listOf(MessageContent.Image("", image), MessageContent.Image(" \n", image))),
+            ),
+            replyToMessageId = "source-msg",
+        )
+
+        assertEquals(2, plan.size)
+        plan.forEachIndexed { index, item ->
+            val request = assertIs<QqBotSendPlanItem.Media>(item).request
+            assertEquals("", request.content)
+            assertEquals("source-msg", request.replyToMessageId)
+            assertEquals(index + 1, request.msgSeq)
+        }
     }
 
     @Test

@@ -156,10 +156,11 @@ internal object QqBotMessageMapper {
         var mentionAllEmitted = false
 
         fun nextRequest(content: String, msgType: Int): QqBotSendRequest {
+            val text = content.trim()
             val normalizedContent = if (msgType == QQBOT_MEDIA_MSG_TYPE) {
-                content.trim().ifBlank { " " }
+                text
             } else {
-                content.trim().ifBlank { QQBOT_EMPTY_MESSAGE_TEXT }
+                text.ifEmpty { QQBOT_EMPTY_MESSAGE_TEXT }
             }
             return QqBotSendRequest(
                 content = normalizedContent,
@@ -217,7 +218,7 @@ internal object QqBotMessageMapper {
                 items += QqBotSendPlanItem.Media(
                     media = sendableMedia.source,
                     request = nextRequest(
-                        content = text.ifBlank { " " },
+                        content = text,
                         msgType = QQBOT_MEDIA_MSG_TYPE,
                     ),
                 )
@@ -228,7 +229,7 @@ internal object QqBotMessageMapper {
                         items += QqBotSendPlanItem.Media(
                             media = extraMedia.source!!,
                             request = nextRequest(
-                                content = extraMedia.fallbackText.ifBlank { " " },
+                                content = extraMedia.fallbackText,
                                 msgType = QQBOT_MEDIA_MSG_TYPE,
                             ),
                         )

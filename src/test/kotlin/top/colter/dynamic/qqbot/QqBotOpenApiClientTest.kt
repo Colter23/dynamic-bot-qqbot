@@ -9,6 +9,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
@@ -648,7 +649,7 @@ class QqBotOpenApiClientTest {
     }
 
     @Test
-    fun `群聊富媒体消息发送提交 media file_info`() {
+    fun `群聊纯富媒体消息省略正文并保留媒体和引用`() {
         val transport = FakeQqBotHttpTransport(
             postResponses = ArrayDeque(
                 listOf(
@@ -665,21 +666,49 @@ class QqBotOpenApiClientTest {
         val receipt = client.sendMessage(
             scope = QqBotOpenApiScope.Group("group-openid"),
             request = QqBotSendRequest(
-                content = "",
+                content = " \n",
                 msgType = QQBOT_MEDIA_MSG_TYPE,
                 mediaFileInfo = " file-info-1 ",
                 replyToMessageId = "source-msg",
                 msgSeq = 2,
+                referenceMessageId = "REFIDX_source",
             ),
         )
 
         assertEquals("media-send-1", receipt.messageId)
         val body = Json.parseToJsonElement(transport.posts.last().body).jsonObject
-        assertEquals(" ", body.getValue("content").jsonPrimitive.content)
+        assertFalse("content" in body)
         assertEquals(7, body.getValue("msg_type").jsonPrimitive.int)
         assertEquals("file-info-1", body.getValue("media").jsonObject.getValue("file_info").jsonPrimitive.content)
         assertEquals("source-msg", body.getValue("msg_id").jsonPrimitive.content)
         assertEquals(2, body.getValue("msg_seq").jsonPrimitive.int)
+        assertEquals("REFIDX_source", body.getValue("message_reference").jsonObject.getValue("message_id").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `单聊富媒体消息仅在有说明时提交正文`() {
+        val transport = FakeQqBotHttpTransport(
+            postResponses = ArrayDeque(
+                listOf(
+                    QqBotHttpResponse(200, """{"access_token":"token-a","expires_in":7200}"""),
+                    QqBotHttpResponse(200, """{"id":"media-send-1"}"""),
+                    QqBotHttpResponse(200, """{"id":"media-send-2"}"""),
+                ),
+            ),
+        )
+        val client = QqBotOpenApiClient(
+            config = QqBotConfig(appId = "app-id", appSecret = "secret"),
+            transport = transport,
+        )
+        val scope = QqBotOpenApiScope.User("user-openid")
+        val media = QqBotSendRequest(content = "", msgType = QQBOT_MEDIA_MSG_TYPE, mediaFileInfo = "file-info")
+
+        client.sendMessage(scope, media)
+        client.sendMessage(scope, media.copy(content = "图片说明"))
+
+        val (imageOnly, imageWithCaption) = transport.posts.takeLast(2).map { Json.parseToJsonElement(it.body).jsonObject }
+        assertFalse("content" in imageOnly)
+        assertEquals("图片说明", imageWithCaption.getValue("content").jsonPrimitive.content)
     }
 
     @Test

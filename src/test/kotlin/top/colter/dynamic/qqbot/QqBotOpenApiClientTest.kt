@@ -433,6 +433,27 @@ class QqBotOpenApiClientTest {
     }
 
     @Test
+    fun `发送回执保留独立的 QQ 引用索引`() {
+        val transport = FakeQqBotHttpTransport(
+            postResponses = ArrayDeque(
+                listOf(
+                    QqBotHttpResponse(200, """{"access_token":"token-a","expires_in":7200}"""),
+                    QqBotHttpResponse(200, """{"id":"ordinary-id","ext_info":{"ref_idx":"REFIDX_send=="}}"""),
+                ),
+            ),
+        )
+        val client = QqBotOpenApiClient(
+            config = QqBotConfig(appId = "app-id", appSecret = "secret"),
+            transport = transport,
+        )
+
+        val receipt = client.sendMessage(QqBotOpenApiScope.Group("group-openid"), QqBotSendRequest(content = "hello"))
+
+        assertEquals("ordinary-id", receipt.messageId)
+        assertEquals("REFIDX_send==", receipt.platformReferenceId)
+    }
+
+    @Test
     fun `单聊富媒体 URL 上传提交官方文件负载`() {
         val transport = FakeQqBotHttpTransport(
             postResponses = ArrayDeque(

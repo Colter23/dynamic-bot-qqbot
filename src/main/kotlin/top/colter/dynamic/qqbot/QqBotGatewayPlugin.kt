@@ -14,6 +14,7 @@ import top.colter.dynamic.core.config.ConfigApplyResult
 import top.colter.dynamic.core.config.ConfigurablePlugin
 import top.colter.dynamic.core.config.loadOrCreate
 import top.colter.dynamic.core.data.IncomingMessage
+import top.colter.dynamic.core.data.IncomingMessageReference
 import top.colter.dynamic.core.data.IncomingMessageSegment
 import top.colter.dynamic.core.data.MediaKind
 import top.colter.dynamic.core.data.MediaRef
@@ -41,6 +42,8 @@ import top.colter.dynamic.core.plugin.MessageSinkRoute
 import top.colter.dynamic.core.plugin.MessageSinkRouteState
 import top.colter.dynamic.core.plugin.MessageTargetCandidate
 import top.colter.dynamic.core.plugin.PluginContext
+import top.colter.dynamic.core.plugin.QuotedMessageContent
+import top.colter.dynamic.core.plugin.QuotedMessageContentProvider
 import top.colter.dynamic.core.tools.loggerFor
 
 private val logger = loggerFor<QqBotGatewayPlugin>()
@@ -57,7 +60,8 @@ internal const val QQBOT_PLUGIN_ID: String = "qqbot-gateway"
 public class QqBotGatewayPlugin :
     AccountRoutedMessageSinkPlugin,
     MessageSinkMediaDeliveryAdvisor,
-    ConfigurablePlugin<QqBotConfig> {
+    ConfigurablePlugin<QqBotConfig>,
+    QuotedMessageContentProvider {
 
     private var pluginId: String = QQBOT_PLUGIN_ID
     private var config: QqBotConfig = QqBotConfig()
@@ -85,6 +89,14 @@ public class QqBotGatewayPlugin :
     override val transportName: String = "QQ 官方机器人"
     override val supportedMessageFeatures: Set<MessageSinkFeature> = emptySet()
     override val supportedTargetPlatforms: Set<PlatformId> = setOf(QQBOT_PLATFORM_ID)
+    override val platformId: PlatformId = QQBOT_PLATFORM_ID
+    override fun supports(message: IncomingMessage): Boolean = message.rawFormat == QQBOT_RAW_FORMAT
+
+    override suspend fun loadQuotedMessage(
+        target: TargetAddress,
+        botAccountId: String?,
+        reference: IncomingMessageReference,
+    ): QuotedMessageContent? = QqBotIncomingMessageMapper.quotedContent(reference)
     override val supportedTargetKinds: Set<TargetKind> = setOf(TargetKind.GROUP, TargetKind.USER)
 
     /**
@@ -742,8 +754,9 @@ public class QqBotGatewayPlugin :
                     return if (receipts.isNotEmpty()) {
                         MessageSendResult.partiallySent(
                             receipts = receipts.map { receipt ->
-                                MessageSendResult.receipt(
+                                MessageSendResult.receiptWithPlatformReference(
                                     sinkMessageId = receipt.messageId,
+                                    platformReferenceId = receipt.platformReferenceId,
                                     sinkRouteId = routeId,
                                     sinkAccountId = accountId,
                                     sinkTransportId = transportId,
@@ -773,8 +786,9 @@ public class QqBotGatewayPlugin :
         }
         return MessageSendResult.sent(
             receipts.map { receipt ->
-                MessageSendResult.receipt(
+                MessageSendResult.receiptWithPlatformReference(
                     sinkMessageId = receipt.messageId,
+                    platformReferenceId = receipt.platformReferenceId,
                     sinkRouteId = routeId,
                     sinkAccountId = accountId,
                     sinkTransportId = transportId,

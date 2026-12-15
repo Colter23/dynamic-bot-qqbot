@@ -69,7 +69,9 @@ class QqBotGatewayPluginSendTest {
             routeId = "qqbot:qq-official:app-id",
         )
 
-        assertFalse(assertIs<MessageSendResult.PartiallySent>(result).routeFailure)
+        val sent = assertIs<MessageSendResult.PartiallySent>(result)
+        assertFalse(sent.routeFailure)
+        assertEquals(List(5) { "REFIDX_group_${it + 1}==" }, sent.receipts.map { it.platformReferenceId })
         assertEquals(
             listOf("source-msg", "source-msg", "source-msg", "source-msg", "source-msg"),
             gateway.sentRequests.map { it.replyToMessageId },
@@ -1167,7 +1169,7 @@ class QqBotGatewayPluginSendTest {
                 failFirstGroupSend?.let { throw it }
             }
             sendCalls += "$accountId:group:$groupOpenid:${request.content}"
-            return QqBotSendReceipt(messageId = "group-send-1")
+            return QqBotSendReceipt(messageId = "group-send-1", platformReferenceId = "REFIDX_group_${request.msgSeq}==")
         }
 
         override suspend fun sendUserMediaMessage(

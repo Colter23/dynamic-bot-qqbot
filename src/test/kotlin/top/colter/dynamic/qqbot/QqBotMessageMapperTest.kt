@@ -18,6 +18,16 @@ import top.colter.dynamic.core.data.TargetAddress
 
 class QqBotMessageMapperTest {
     @Test
+    fun `普通文字中的艾特标签按文本发送`() {
+        val text = """直播表 <qqbot-at-everyone /> <qqbot-at-user id="member" /> <@another> 1 < 2"""
+        val batches = listOf(MessageBatch(listOf(MessageContent.Text(text))))
+        val expected = """直播表 &lt;qqbot-at-everyone /&gt; &lt;qqbot-at-user id="member" /&gt; &lt;@another&gt; 1 < 2"""
+
+        assertEquals(expected, QqBotMessageMapper.toSendPlan(batches).single().request.content)
+        assertEquals(expected, QqBotMessageMapper.toTextRequest(batches).content)
+    }
+
+    @Test
     fun `本地文件解析支持 Windows 盘符路径`() {
         val file = createTempImage()
 

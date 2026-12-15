@@ -20,6 +20,7 @@ import top.colter.dynamic.core.data.MessageBatch
 import top.colter.dynamic.core.data.MessageContent
 import top.colter.dynamic.core.data.TargetAddress
 import top.colter.dynamic.core.data.TargetKind
+import top.colter.dynamic.core.plugin.QuotedMessageContent
 
 internal data class QqBotSendRequest(
     val content: String,
@@ -64,6 +65,7 @@ internal fun QqBotSendPlanItem.withRequest(request: QqBotSendRequest): QqBotSend
 internal data class QqBotSendReceipt(
     val messageId: String,
     val rawPayload: String = "",
+    val platformReferenceId: String? = null,
 )
 
 internal enum class QqBotMediaFileType(val code: Int, val label: String) {
@@ -126,7 +128,7 @@ internal object QqBotMessageMapper {
     ): QqBotSendRequest {
         val content = batches
             .flatMap { it.content }
-            .joinToString(separator = "\n") { it.fallbackText }
+            .joinToString(separator = "\n") { it.fallbackText.escapeMentionMarkup() }
             .trim()
         return QqBotSendRequest(
             content = content.ifBlank { QQBOT_EMPTY_MESSAGE_TEXT },
@@ -182,17 +184,17 @@ internal object QqBotMessageMapper {
                 when {
                     media != null -> {
                         if (media.source == null) {
-                            textParts += media.fallbackText.ifBlank {
+                            textParts += media.fallbackText.escapeMentionMarkup().ifBlank {
                                 "（暂不支持发送${media.fileType.label}，请使用 HTTP(S) URL 或本地文件）"
                             }
                         } else {
-                            textParts += media.fallbackText
+                            textParts += media.fallbackText.escapeMentionMarkup()
                         }
                     }
                     // 官方 at 协议：<qqbot-at-user id=""/>（群聊/单聊可用，<@userid> 已弃用）
                     content is MessageContent.Mention && content.target.externalId.isNotBlank() -> {
                         textParts += content.mentionSyntax(content.target.externalId)
-                            .takeIf { it.isNotBlank() } ?: content.fallbackText
+                            .takeIf { it.isNotBlank() } ?: content.fallbackText.escapeMentionMarkup()
                     }
                     content is MessageContent.MentionAll -> {
                         if (mentionAllAllowed && !mentionAllEmitted) {
@@ -204,10 +206,10 @@ internal object QqBotMessageMapper {
                                 textParts += QQBOT_MENTION_ALL_SYNTAX
                             }
                         } else {
-                            textParts += content.fallbackText.ifBlank { QQBOT_MENTION_ALL_FALLBACK }
+                            textParts += content.fallbackText.escapeMentionMarkup().ifBlank { QQBOT_MENTION_ALL_FALLBACK }
                         }
                     }
-                    else -> textParts += content.fallbackText
+                    else -> textParts += content.fallbackText.escapeMentionMarkup()
                 }
             }
 
@@ -228,7 +230,7 @@ internal object QqBotMessageMapper {
                         items += QqBotSendPlanItem.Media(
                             media = extraMedia.source!!,
                             request = nextRequest(
-                                content = extraMedia.fallbackText.ifBlank { " " },
+                            content = extraMedia.fallbackText.escapeMentionMarkup().ifBlank { " " },
                                 msgType = QQBOT_MEDIA_MSG_TYPE,
                             ),
                         )
@@ -275,6 +277,10 @@ internal object QqBotMessageMapper {
         return mapNotNull { it.trim().takeIf(String::isNotBlank) }
             .joinToString(separator = "\n")
             .trim()
+    }
+
+    private fun String.escapeMentionMarkup(): String = QQBOT_TEXT_MENTION_TAG.replace(this) { match ->
+        match.value.replace("<", "&lt;").replace(">", "&gt;")
     }
 
     /** 官方 at 协议语法；openid 为空时返回空串，由调用方回退到 fallbackText。 */
@@ -553,18 +559,30 @@ internal object QqBotIncomingMessageMapper {
      */
     private fun JsonObject.quotedMessage(): QqBotQuotedMessage? {
         val explicitIndex = messageSceneExt()["ref_msg_idx"]?.trim()?.takeIf { it.isNotBlank() }
-        if (explicitIndex == null && messageType() != QQBOT_MESSAGE_TYPE_QUOTE) return null
-        val elements = msgElements()
-        val quotedIndex = explicitIndex
-            ?: elements.firstOrNull()?.index?.trim()?.takeIf { it.isNotBlank() }
-            ?: return null
-        val quoted = elements.firstOrNull { it.index == quotedIndex } ?: elements.firstOrNull()
+        val isQuote = messageType() == QQBOT_MESSAGE_TYPE_QUOTE
+        if (explicitIndex == null && !isQuote) return null
+        val elements = get("msg_elements")?.asArrayOrNull()?.mapNotNull { it.asObjectOrNull() }.orEmpty()
+        val quotedIndex = explicitIndex ?: elements.firstOrNull()?.quotedIndex() ?: return null
+        val quoted = elements.firstOrNull { it.quotedIndex() == quotedIndex }
+            ?: elements.singleOrNull()?.takeIf { element ->
+                val elementIndex = element.quotedIndex()
+                isQuote && (elementIndex == null ||
+                    quotedIndex.startsWith("TMP_") && elementIndex.startsWith("REFIDX_"))
+            }
         return QqBotQuotedMessage(
             messageId = quotedIndex,
-            senderId = quoted?.senderId,
-            rawPayload = quoted?.rawPayload.orEmpty(),
+            platformReferenceId = quoted?.quotedIndex() ?: quotedIndex,
+            senderId = quoted?.quotedSenderId(),
+            rawPayload = quoted?.let { json.encodeToString(JsonElement.serializer(), it) },
         )
     }
+
+    private fun JsonObject.quotedIndex(): String? = jsonString("msg_idx")?.trim()?.takeIf(String::isNotBlank)
+
+    private fun JsonObject.quotedSenderId(): String? = jsonString("author", "member_openid")
+        ?: jsonString("author", "group_member_openid")
+        ?: jsonString("author", "user_openid")
+        ?: jsonString("author", "openid")
 
     /** `message_scene.ext` 为 `key=value` 字符串列表；非字符串元素与空值忽略。 */
     private fun JsonObject.messageSceneExt(): Map<String, String> {
@@ -585,27 +603,10 @@ internal object QqBotIncomingMessageMapper {
             .orEmpty()
     }
 
-    private fun JsonObject.msgElements(): List<QqBotMsgElement> {
-        return get("msg_elements")
-            ?.asArrayOrNull()
-            ?.mapNotNull { element ->
-                val item = element.asObjectOrNull() ?: return@mapNotNull null
-                val index = item.jsonString("msg_idx") ?: return@mapNotNull null
-                QqBotMsgElement(
-                    index = index,
-                    senderId = item.jsonString("author", "member_openid")
-                        ?: item.jsonString("author", "user_openid")
-                        ?: item.jsonString("author", "openid"),
-                    rawPayload = json.encodeToString(JsonElement.serializer(), element),
-                )
-            }
-            .orEmpty()
-    }
-
     private fun QqBotQuotedMessage.toSegment(): IncomingMessageSegment.Reply {
         return IncomingMessageSegment.Reply(
             messageId = messageId,
-            rawPayload = rawPayload.takeIf { it.isNotBlank() },
+            rawPayload = rawPayload,
         )
     }
 
@@ -613,8 +614,27 @@ internal object QqBotIncomingMessageMapper {
         return IncomingMessageReference(
             messageId = messageId,
             senderId = senderId,
-            rawPayload = rawPayload.takeIf { it.isNotBlank() },
-        )
+            rawPayload = rawPayload,
+        ).withPlatformReferenceId(platformReferenceId).withTransportId("qqbot")
+    }
+
+    fun quotedContent(reference: IncomingMessageReference): QuotedMessageContent? {
+        val raw = reference.rawPayload ?: return null
+        val item = runCatching { json.parseToJsonElement(raw).asObjectOrNull() }.getOrNull() ?: return null
+        val senderId = item.quotedSenderId()
+        val unsupportedType = when (item.messageType()) {
+            QQBOT_MESSAGE_TYPE_ARK -> "ark"
+            QQBOT_MESSAGE_TYPE_PARALLEL -> "parallel_message"
+            QQBOT_MESSAGE_TYPE_CHAT_RECORD -> "chat_record"
+            else -> "ark".takeIf { item["ark_data"]?.asObjectOrNull() != null }
+        }
+        if (unsupportedType != null) {
+            return QuotedMessageContent(senderId = senderId, segments = listOf(IncomingMessageSegment.Unknown(unsupportedType)))
+        }
+        val content = item.jsonString("content").orEmpty()
+        val segments = buildSegments(content, item.attachments()).toMutableList()
+        if (item["msg_elements"]?.asArrayOrNull()?.isNotEmpty() == true) segments += IncomingMessageSegment.Unknown("nested_message")
+        return QuotedMessageContent(senderId = senderId, text = content, segments = segments)
     }
 
     /** `message_type=3` 的卡片消息：从 `ark_data.fields` 提取明确跳转链接。 */
@@ -746,18 +766,11 @@ private data class QqBotIncomingMention(
     val rawPayload: String,
 )
 
-/** 被引用的消息：[messageId] 为平台消息索引（如 `REFIDX_xxx==`），用于回复时携带引用。 */
 private data class QqBotQuotedMessage(
     val messageId: String,
+    val platformReferenceId: String,
     val senderId: String?,
-    val rawPayload: String,
-)
-
-/** `msg_elements` 中的一条被引用消息元素。 */
-private data class QqBotMsgElement(
-    val index: String,
-    val senderId: String?,
-    val rawPayload: String,
+    val rawPayload: String?,
 )
 
 internal const val QQBOT_RAW_FORMAT: String = "qqbot-api-v2-dispatch-json"
@@ -774,6 +787,9 @@ internal const val QQBOT_GROUP_MSG_RECEIVE: String = "GROUP_MSG_RECEIVE"
 internal const val QQBOT_GROUP_MSG_REJECT: String = "GROUP_MSG_REJECT"
 internal const val QQBOT_TEXT_MSG_TYPE: Int = 0
 internal const val QQBOT_MEDIA_MSG_TYPE: Int = 7
+private const val QQBOT_MESSAGE_TYPE_ARK: Int = 3
+private const val QQBOT_MESSAGE_TYPE_PARALLEL: Int = 101
+private const val QQBOT_MESSAGE_TYPE_CHAT_RECORD: Int = 102
 internal const val QQBOT_MESSAGE_TYPE_QUOTE: Int = 103
 
 /** 携带消息体、可作为回复/引用对象的消息事件。 */
@@ -790,3 +806,4 @@ internal const val QQBOT_MENTION_ALL_SYNTAX: String = "<qqbot-at-everyone />"
 /** 不能真正 @ 时的纯文本降级内容，同时用作被平台拒绝后的重发文本。 */
 internal const val QQBOT_MENTION_ALL_FALLBACK: String = "@全体成员"
 private val QQBOT_OFFICIAL_MENTION_PATTERN: Regex = Regex("""<@([^>]+)>""")
+private val QQBOT_TEXT_MENTION_TAG = Regex("""<(?:@[^>]+|qqbot-at-(?:user|everyone)\b[^>]*)>""", RegexOption.IGNORE_CASE)

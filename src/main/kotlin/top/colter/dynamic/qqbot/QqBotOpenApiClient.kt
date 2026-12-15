@@ -514,6 +514,13 @@ internal class QqBotOpenApiClient(
         }
         return QqBotSendReceipt(
             messageId = messageId,
+            platformReferenceId = root["ext_info"]
+                ?.asObjectOrNull()
+                ?.get("ref_idx")
+                ?.asPrimitiveOrNull()
+                ?.contentOrNull
+                ?.trim()
+                ?.takeIf { it.isNotBlank() },
             rawPayload = response.body,
         )
     }

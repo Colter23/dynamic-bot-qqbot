@@ -4,6 +4,7 @@ QQ 官方机器人插件，用于让 dynamic-bot 通过 QQ 开放平台的官方
 
 主项目：[dynamic-bot](https://github.com/Colter23/dynamic-bot)
 
+QQ 官方机器人插件 `0.0.4` 使用插件 API 6，请搭配主程序 `0.0.12` 或兼容后续版本。主程序 `0.0.11` 请使用插件 `0.0.3`。
 
 
 ## **！用法！**

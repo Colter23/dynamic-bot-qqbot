@@ -3,7 +3,9 @@ package top.colter.dynamic.qqbot
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import top.colter.dynamic.core.data.IncomingMessageReference
 import top.colter.dynamic.core.data.IncomingMessageSegment
 import top.colter.dynamic.core.data.MediaKind
 import top.colter.dynamic.core.data.TargetKind
@@ -497,6 +499,59 @@ class QqBotIncomingMessageMapperTest {
         assertEquals("REFIDX_quoted==", assertIs<IncomingMessageSegment.Reply>(incoming.segments[0]).messageId)
         assertEquals("REFIDX_quoted==", incoming.replyTo?.messageId)
         assertEquals("quoted-member", incoming.replyTo?.senderId)
+        assertEquals("被引用内容", incoming.replyTo?.let(QqBotIncomingMessageMapper::quotedContent)?.text)
+    }
+
+    @Test
+    fun `引用只读取索引匹配的消息元素和附件`() {
+        fun incoming(elementIndex: String, referenceIndex: String = "REFIDX_quoted==") = assertNotNull(QqBotIncomingMessageMapper.toIncomingMessage(
+            QqBotIncomingEvent(
+                type = QQBOT_GROUP_MESSAGE_CREATE,
+                botAccountId = "bot-app-id",
+                rawPayload = """
+                    {"op":0,"s":12,"t":"GROUP_MESSAGE_CREATE","d":{
+                      "id":"ordinary-event","group_openid":"group-openid","author":{"member_openid":"member"},
+                      "content":"/db remember plan","message_type":103,
+                      "message_scene":{"ext":["msg_idx=REFIDX_current==","ref_msg_idx=$referenceIndex"]},
+                      "msg_elements":[{"msg_idx":"$elementIndex","content":"plan","attachments":[
+                        {"content_type":"image/png","url":"https://cdn.example.test/image.png"},
+                        {"content_type":"video/mp4","url":"https://cdn.example.test/clip.mp4"}
+                      ]}]
+                    }}
+                """.trimIndent(),
+            ),
+        ))
+
+        val event = incoming("REFIDX_quoted==")
+        assertEquals("ordinary-event", event.messageId)
+        val reference = assertNotNull(event.replyTo)
+        assertEquals("REFIDX_quoted==", reference.platformReferenceId)
+        val content = assertNotNull(QqBotIncomingMessageMapper.quotedContent(reference))
+        assertEquals("plan", content.text)
+        assertEquals("https://cdn.example.test/image.png", assertIs<IncomingMessageSegment.Image>(content.segments[1]).url)
+        assertIs<IncomingMessageSegment.Video>(content.segments[2])
+
+        val mismatchedReference = assertNotNull(incoming("REFIDX_other==").replyTo)
+        assertEquals("REFIDX_quoted==", mismatchedReference.platformReferenceId)
+        assertNull(QqBotIncomingMessageMapper.quotedContent(mismatchedReference))
+
+        val temporaryReference = assertNotNull(incoming("REFIDX_quoted==", "TMP_quoted").replyTo)
+        assertEquals("TMP_quoted", temporaryReference.messageId)
+        assertEquals("REFIDX_quoted==", temporaryReference.platformReferenceId)
+        assertEquals(content, QqBotIncomingMessageMapper.quotedContent(temporaryReference))
+    }
+
+    @Test
+    fun `引用卡片和结构化消息时不保存平台生成的摘要`() {
+        for ((type, expected) in listOf(3 to "ark", 101 to "parallel_message", 102 to "chat_record")) {
+            val reference = IncomingMessageReference(
+                messageId = "REFIDX_quoted==",
+                rawPayload = """{"message_type":$type,"content":"平台生成的摘要"}""",
+            )
+            val content = assertNotNull(QqBotIncomingMessageMapper.quotedContent(reference))
+            assertEquals("", content.text)
+            assertEquals(expected, assertIs<IncomingMessageSegment.Unknown>(content.segments.single()).segmentType)
+        }
     }
 
     @Test

@@ -102,6 +102,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: dynamic-bot-qqbot ${{ github.ref_name }}
+          # Older hosts may still cache a catalog that requests the latest API 5 release.
+          make_latest: 'false'
           files: |
             release/*-all.jar
             release/*-all.jar.sha256

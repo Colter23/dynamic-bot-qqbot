@@ -449,7 +449,9 @@ internal class QqBotOpenApiClient(
         val reference = request.referenceMessageId?.trim()?.takeIf { it.isNotBlank() }
         return json.encodeToString(
             buildJsonObject {
-                put("content", JsonPrimitive(request.content.ifBlank { " " }))
+                if (request.msgType != QQBOT_MEDIA_MSG_TYPE || request.content.isNotBlank()) {
+                    put("content", JsonPrimitive(request.content.ifBlank { " " }))
+                }
                 put("msg_type", JsonPrimitive(request.msgType))
                 if (mediaFileInfo != null) {
                     put(

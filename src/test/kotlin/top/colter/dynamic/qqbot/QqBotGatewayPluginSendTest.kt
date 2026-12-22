@@ -14,6 +14,8 @@ import top.colter.dynamic.core.data.MediaRef
 import top.colter.dynamic.core.data.Message
 import top.colter.dynamic.core.data.MessageBatch
 import top.colter.dynamic.core.data.MessageContent
+import top.colter.dynamic.core.data.MessageTextAction
+import top.colter.dynamic.core.data.MessageTextRun
 import top.colter.dynamic.core.data.TargetAddress
 import top.colter.dynamic.core.data.TargetKind
 import top.colter.dynamic.core.plugin.MessageRecallRequest
@@ -1076,6 +1078,173 @@ class QqBotGatewayPluginSendTest {
         assertTrue(gateway.sentRequests.single().content.contains("<qqbot-at-everyone />"))
     }
 
+    private val markdownTarget = TargetAddress.of("qq-official", TargetKind.GROUP, "group-openid")
+    private val markdownImage = MessageContent.Image("", MediaRef("https://example.com/a(1).png", MediaKind.IMAGE))
+    private val markdownBatch = MessageBatch(listOf(markdownImage, MessageContent.Text("说明")))
+    private val markdownRoute = "qqbot:qq-official:app-id"
+
+    private fun smartPlugin(gateway: FakeGateway) = QqBotGatewayPlugin().prepareSendTest().apply {
+        setPrivate("config", QqBotConfig(messageFormat = QqBotMessageFormat.SMART_MARKDOWN))
+        setPrivate("gateway", gateway)
+        setPrivate("running", true)
+    }
+
+    @Test
+    fun 普通模式下显式按钮无权限时只降级当前批次() = runBlocking {
+        val gateway = FakeGateway(failFirstGroupSend = QqBotOpenApiException("发送", 403, "304037", "无按钮权限", ""))
+        val plugin = smartPlugin(gateway).apply { setPrivate("config", QqBotConfig()) }
+        val rich = MessageContent.Text.formatted(listOf(
+            MessageTextRun("正文\n"), MessageTextRun("原文", url = "https://example.org", action = MessageTextAction.OPEN_URL),
+        ))
+        val ordinary = MessageBatch(listOf(MessageContent.Text("下一条")))
+        val request = sendRequest(markdownTarget, listOf(MessageBatch(listOf(rich), "markdown"), ordinary), "source")
+        val result = assertIs<MessageSendResult.Sent>(plugin.sendMessage(request, markdownRoute))
+        assertEquals(2, result.receipts.size)
+        assertEquals(listOf(2, 2, 0), gateway.sentRequests.map { it.msgType })
+        assertEquals(listOf(1, 2, 3), gateway.sentRequests.map { it.msgSeq })
+        assertEquals(listOf("正文", "正文\n原文：https://example.org", "下一条"), gateway.sentRequests.map { it.content })
+        assertEquals(listOf(true, false, false), gateway.sentRequests.map { it.keyboard != null })
+    }
+
+    private fun rejection(code: String) = QqBotOpenApiException("发送", 400, code, "测试拒绝", "")
+
+    private val action = MessageContent.Text.formatted(listOf(
+        MessageTextRun("查看", action = MessageTextAction.OPEN_URL, url = "https://example.org"),
+    ))
+
+    @Test
+    fun 按钮权限拒绝仅移除键盘并保留多图且随后不再试探() = runBlocking {
+        val gateway = FakeGateway(rejections = listOf(rejection("304037")))
+        val plugin = smartPlugin(gateway)
+        val batch = MessageBatch(List(5) { markdownImage } + action, "markdown")
+        repeat(2) { assertIs<MessageSendResult.Sent>(plugin.sendMessage(sendRequest(markdownTarget, listOf(batch), "source"), markdownRoute)) }
+        assertEquals(listOf(2, 2, 2), gateway.sentRequests.map { it.msgType })
+        assertEquals(listOf(true, false, false), gateway.sentRequests.map { it.keyboard != null })
+        assertTrue(gateway.sentRequests.drop(1).all { it.content.contains("查看：https://example.org") && it.content.split("![图片").size == 6 })
+        assertTrue(gateway.mediaCalls.isEmpty())
+    }
+
+    @Test
+    fun 连续拒绝后不重新添加全体或按钮且不影响未拒绝的下一条() = runBlocking {
+        for (codes in listOf(listOf("304019", "304039", "50055"), listOf("304039", "304019", "50055"))) {
+            val gateway = FakeGateway(rejections = codes.map(::rejection))
+            val plugin = smartPlugin(gateway)
+            val batch = MessageBatch(listOf(MessageContent.MentionAll(""), action), "markdown")
+            val result = plugin.sendMessage(sendRequest(markdownTarget, listOf(batch, batch), "source"), markdownRoute)
+            assertEquals(2, assertIs<MessageSendResult.Sent>(result).receipts.size)
+            val requests = gateway.sentRequests
+            assertEquals(listOf(2, 2, 2, 0, 2), requests.map { it.msgType })
+            assertEquals((1..5).toList(), requests.map { it.msgSeq })
+            assertTrue(requests.drop(codes.indexOf("304019") + 1).none { QQBOT_MENTION_ALL_SYNTAX in it.content })
+            assertTrue(requests.take(4).drop(codes.indexOf("304039") + 1).none { it.keyboard != null })
+            assertTrue(requests.last().keyboard != null)
+        }
+    }
+
+    @Test
+    fun 明确无Markdown权限后下一批直接发送普通消息() = runBlocking {
+        val gateway = FakeGateway(rejections = listOf(rejection("50056")))
+        val plugin = smartPlugin(gateway)
+        val batch = MessageBatch(listOf(action), "markdown")
+        assertIs<MessageSendResult.Sent>(plugin.sendMessage(sendRequest(markdownTarget, listOf(batch, batch)), markdownRoute))
+        assertEquals(listOf(2, 0, 0), gateway.sentRequests.map { it.msgType })
+    }
+
+    @Test
+    fun 降级途中超时不继续发送也不缓存参数错误() = runBlocking {
+        val gateway = FakeGateway(rejections = listOf(rejection("304039"), java.net.http.HttpTimeoutException("timeout")))
+        val plugin = smartPlugin(gateway)
+        val request = sendRequest(markdownTarget, listOf(MessageBatch(listOf(action), "markdown")))
+        assertIs<MessageSendResult.Uncertain>(plugin.sendMessage(request, markdownRoute))
+        assertEquals(2, gateway.sentRequests.size)
+        assertIs<MessageSendResult.Sent>(plugin.sendMessage(request, markdownRoute))
+        assertTrue(gateway.sentRequests.last().keyboard != null)
+    }
+
+    @Test
+    fun 权限按账号与能力隔离且到期后自动恢复() {
+        var now = 0L
+        val policy = QqBotMarkdownPolicy { now }
+        val keyboard = QqBotMarkdownPolicy.Capability.KEYBOARD
+        val markdown = QqBotMarkdownPolicy.Capability.MARKDOWN
+        assertTrue(policy.rejected("a", "304037"))
+        assertFalse(policy.rejected("a", "304037"))
+        assertTrue(policy.allowed("b", keyboard))
+        assertTrue(policy.allowed("a", markdown))
+        assertFalse(policy.allowed("a", keyboard))
+        now += 30 * 60_000L
+        assertTrue(policy.allowed("a", keyboard))
+        for (code in listOf("304036", "40034127", "50056")) {
+            assertTrue(policy.rejected("a", code))
+            assertFalse(policy.allowed("a", markdown))
+            assertTrue(policy.allowed("a", keyboard))
+            now += 30 * 60_000L
+            assertTrue(policy.allowed("a", markdown))
+        }
+    }
+
+    @Test
+    fun 智能模式合并图文并保留分段引用配额及回执() = runBlocking {
+        val gateway = FakeGateway()
+        val plugin = smartPlugin(gateway)
+        plugin.setPrivate("messageIndexKeeper", QqBotMessageIndexKeeper().apply { remember("source", "ref-index") })
+        val batch = MessageBatch(listOf(markdownImage, MessageContent.MentionAll(""), markdownImage))
+        val result = plugin.sendMessage(sendRequest(markdownTarget, listOf(batch, markdownBatch), "source"), markdownRoute)
+        val sent = assertIs<MessageSendResult.Sent>(result)
+        assertEquals(listOf(2, 2), gateway.sentRequests.map { it.msgType })
+        assertEquals(listOf(1, 2), gateway.sentRequests.map { it.msgSeq })
+        assertTrue(gateway.sentRequests.all { it.referenceMessageId == "ref-index" && it.replyToMessageId == "source" })
+        assertEquals(2, gateway.sentRequests.first().content.split("![图片").size - 1)
+        assertTrue(QQBOT_MENTION_ALL_SYNTAX in gateway.sentRequests.first().content)
+        assertEquals(listOf("REFIDX_group_1==", "REFIDX_group_2=="), sent.receipts.map { it.platformReferenceId })
+        assertTrue(gateway.mediaCalls.isEmpty())
+    }
+
+    @Test
+    fun 仅明确拒绝时降级一次且使用新的回复序号() = runBlocking {
+        val gateway = FakeGateway(failFirstGroupSend = QqBotOpenApiException("发送", 400, "304010", "转存失败", ""))
+        val plugin = smartPlugin(gateway)
+        plugin.setPrivate("messageIndexKeeper", QqBotMessageIndexKeeper().apply { remember("source", "ref-index") })
+        val result = plugin.sendMessage(sendRequest(markdownTarget, listOf(markdownBatch), "source"), markdownRoute)
+        assertIs<MessageSendResult.Sent>(result)
+        assertEquals(listOf(2, 7), gateway.sentRequests.map { it.msgType })
+        assertEquals(listOf(1, 2), gateway.sentRequests.map { it.msgSeq })
+        assertTrue(gateway.sentRequests.all { it.referenceMessageId == "ref-index" })
+    }
+
+    @Test
+    fun 上传前失败不占用被动回复次数() = runBlocking {
+        val gateway = FakeGateway()
+        val plugin = smartPlugin(gateway)
+        val batch = MessageBatch(listOf(MessageContent.Image("", MediaRef(createTempImage().toString())), MessageContent.Text("图")))
+        assertIs<MessageSendResult.Sent>(plugin.sendMessage(sendRequest(markdownTarget, listOf(batch), "source"), markdownRoute))
+        assertEquals(7, gateway.sentRequests.single().msgType)
+        assertEquals(1, gateway.sentRequests.single().msgSeq)
+    }
+
+    @Test
+    fun 降级后配额不足不发送残缺图片组() = runBlocking {
+        val gateway = FakeGateway(failFirstGroupSend = QqBotOpenApiException("发送", 400, "50055", "格式错误", ""))
+        val plugin = smartPlugin(gateway)
+        val batch = MessageBatch(List(5) { markdownImage })
+        val result = plugin.sendMessage(sendRequest(markdownTarget, listOf(batch), "source"), markdownRoute)
+        assertFalse(assertIs<MessageSendResult.Failed>(result).retryable)
+        assertEquals(2, gateway.sentRequests.single().msgType)
+    }
+
+    @Test
+    fun 超时和限流不自动改发普通消息() = runBlocking {
+        listOf(java.net.http.HttpTimeoutException("timeout"), QqBotOpenApiException("发送", 429, "504000", "限流", ""),
+            QqBotOpenApiException("发送", 400, "50055", "不确定", "", outcomeUnknownFlag = true)).forEach { error ->
+            val gateway = FakeGateway(failFirstGroupSend = error)
+            val plugin = smartPlugin(gateway)
+            val result = plugin.sendMessage(sendRequest(markdownTarget, listOf(markdownBatch)), markdownRoute)
+            if (error is QqBotOpenApiException && error.statusCode == 429) assertIs<MessageSendResult.Failed>(result)
+            else assertIs<MessageSendResult.Uncertain>(result)
+            assertEquals(2, gateway.sentRequests.single().msgType)
+        }
+    }
+
     private fun QqBotGatewayPlugin.prepareSendTest(): QqBotGatewayPlugin {
         setPrivate("config", QqBotConfig())
         val keeper = QqBotReplySeqKeeper()
@@ -1132,6 +1301,7 @@ class QqBotGatewayPluginSendTest {
         private val state: MessageSinkRouteState = MessageSinkRouteState.READY,
         private val avatar: MediaRef? = null,
         private val failFirstGroupSend: Throwable? = null,
+        private val rejections: List<Throwable> = emptyList(),
     ) : QqBotGateway {
         val sendCalls: MutableList<String> = mutableListOf()
         val sentRequests: MutableList<QqBotSendRequest> = mutableListOf()
@@ -1164,6 +1334,7 @@ class QqBotGatewayPluginSendTest {
             request: QqBotSendRequest,
         ): QqBotSendReceipt {
             sentRequests += request
+            rejections.getOrNull(sentRequests.lastIndex)?.let { throw it }
             if (!groupSendAttempted) {
                 groupSendAttempted = true
                 failFirstGroupSend?.let { throw it }

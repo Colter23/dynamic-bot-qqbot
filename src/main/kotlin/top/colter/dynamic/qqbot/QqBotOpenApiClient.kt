@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
@@ -135,7 +136,7 @@ internal class QqBotOpenApiClient(
         if (request.replyToMessageId.isNullOrBlank()) {
             messageRateLimiter.acquire(scope)
         }
-        val body = encodeSendRequest(request)
+        val body = encodeSendRequest(request, scope)
         val response = authorizedRequest { headers ->
             transport.postJson(
                 url = "$OPEN_API_BASE_URL/v2/${scope.resource}/${scope.id.pathSegment()}/messages",
@@ -252,6 +253,55 @@ internal class QqBotOpenApiClient(
             "https://" + drop(plainScheme.length)
         } else {
             this
+        }
+    }
+
+    /** Markdown 素材与按会话上传的富媒体 file_info 互不通用。 */
+    fun uploadMarkdownImage(image: MarkdownImage): MarkdownResource {
+        fun post(step: String, body: JsonObject): JsonObject {
+            val response = authorizedRequest { headers ->
+                transport.postJsonWithTimeout("$OPEN_API_BASE_URL/v2/media-images/$step", headers,
+                    json.encodeToString(body), UPLOAD_CONTROL_TIMEOUT)
+            }
+            ensureSuccess("QQ 图片素材 $step", response)
+            return parseResponseObject("QQ 图片素材 $step", response.body)
+        }
+        fun JsonObject.required(name: String): String = this[name]?.asPrimitiveOrNull()?.contentOrNull
+            ?.takeIf { it.isNotBlank() } ?: error("QQ 图片素材响应缺少 $name")
+
+        val ticket = post("prepare", buildJsonObject {
+            put("file_name", JsonPrimitive("dynamic-" + image.md5 + "." + image.format))
+            put("file_size", JsonPrimitive(image.bytes.size))
+            put("content_type", JsonPrimitive(image.mime))
+            put("md5", JsonPrimitive(image.md5))
+            put("sha1", JsonPrimitive(image.sha1))
+        })
+        val uploadId = ticket.required("upload_id")
+        val url = ticket.required("presigned_url")
+        val uri = URI(url)
+        require(uri.scheme == "https" && uri.userInfo == null && uri.host?.endsWith(".myqcloud.com", true) == true) {
+            "QQ 图片素材上传地址不受支持"
+        }
+        val uploaded = transport.putImage(url, image.bytes, image.mime)
+        ensureSuccess("上传 QQ 图片素材", uploaded)
+        val etag = uploaded.etag?.trim()?.trim('"')
+        check(image.md5.equals(etag, true)) { "QQ 图片素材上传校验失败" }
+        val complete = post("complete", buildJsonObject {
+            put("upload_id", JsonPrimitive(uploadId))
+            put("md5", JsonPrimitive(image.md5))
+        })
+        return MarkdownResource(complete.required("image_id"), complete.required("url"),
+            complete["ttl"]?.asPrimitiveOrNull()?.longOrNull ?: 7_776_000L)
+    }
+
+    fun deleteMarkdownImage(imageId: String) {
+        val response = authorizedRequest { headers ->
+            transport.delete("$OPEN_API_BASE_URL/v2/media-images/" + imageId.pathSegment() + "/delete", headers)
+        }
+        try {
+            ensureSuccess("删除 QQ 图片素材", response)
+        } catch (e: QqBotOpenApiException) {
+            if (e.code != "40035008") throw e
         }
     }
 
@@ -435,10 +485,11 @@ internal class QqBotOpenApiClient(
         )
     }
 
-    private fun encodeSendRequest(request: QqBotSendRequest): String {
+    private fun encodeSendRequest(request: QqBotSendRequest, scope: QqBotOpenApiScope): String {
         require(request.msgType >= 0) { "QQ 官方机器人消息类型不能为负数" }
         require(request.msgSeq >= 1) { "QQ 官方机器人 msg_seq 必须大于 0" }
         val mediaFileInfo = request.mediaFileInfo?.trim()?.takeIf { it.isNotBlank() }
+        require(request.keyboard == null || request.msgType == QQBOT_MARKDOWN_MSG_TYPE) { "只有 Markdown 消息可以携带按钮" }
         require(request.msgType != QQBOT_MEDIA_MSG_TYPE || mediaFileInfo != null) {
             "QQ 官方机器人富媒体消息必须包含 file_info"
         }
@@ -449,10 +500,50 @@ internal class QqBotOpenApiClient(
         val reference = request.referenceMessageId?.trim()?.takeIf { it.isNotBlank() }
         return json.encodeToString(
             buildJsonObject {
-                if (request.msgType != QQBOT_MEDIA_MSG_TYPE || request.content.isNotBlank()) {
+                if (request.msgType == QQBOT_MARKDOWN_MSG_TYPE) {
+                    require(request.content.isNotBlank()) { "Markdown 内容不能为空" }
+                    put("markdown", buildJsonObject {
+                        put("content", JsonPrimitive(request.content))
+                        put("force_verify_image_resource", JsonPrimitive(true))
+                    })
+                } else if (request.msgType != QQBOT_MEDIA_MSG_TYPE || request.content.isNotBlank()) {
                     put("content", JsonPrimitive(request.content.ifBlank { " " }))
                 }
                 put("msg_type", JsonPrimitive(request.msgType))
+                request.keyboard?.takeIf { it.rows.isNotEmpty() }?.let { keyboard ->
+                    put("keyboard", buildJsonObject {
+                        put("content", buildJsonObject {
+                            put("rows", buildJsonArray {
+                                keyboard.rows.forEach { row ->
+                                    add(buildJsonObject {
+                                        put("buttons", buildJsonArray {
+                                            row.buttons.forEach { button ->
+                                                add(buildJsonObject {
+                                                    put("id", JsonPrimitive(button.id))
+                                                    put("render_data", buildJsonObject {
+                                                        put("label", JsonPrimitive(button.label))
+                                                        put("visited_label", JsonPrimitive(button.label))
+                                                        put("style", JsonPrimitive(button.style))
+                                                    })
+                                                    put("action", buildJsonObject {
+                                                        put("type", JsonPrimitive(button.actionType))
+                                                        put("permission", buildJsonObject { put("type", JsonPrimitive(2)) })
+                                                        put("data", JsonPrimitive(button.data))
+                                                        put("unsupport_tips", JsonPrimitive("请升级 QQ 后重试"))
+                                                        if (button.actionType == 2) {
+                                                            put("enter", JsonPrimitive(button.enter && scope is QqBotOpenApiScope.User))
+                                                            put("reply", JsonPrimitive(button.reply))
+                                                        }
+                                                    })
+                                                })
+                                            }
+                                        })
+                                    })
+                                }
+                            })
+                        })
+                    })
+                }
                 if (mediaFileInfo != null) {
                     put(
                         "media",
@@ -707,6 +798,8 @@ internal class QqBotOpenApiException(
             "40054005" -> false
             // 上传大小超限、格式不支持：终态失败
             "850019", "850031" -> false
+            "304037", "304038", "304039", "304040", "305007", "40034029", "40034011" -> false
+            "304003", "50037", "50041", "50042", "50055", "50056", "40034124", "40034127" -> false
             else -> true
         }
 
@@ -733,6 +826,9 @@ internal interface QqBotHttpTransport {
 
     fun delete(url: String, headers: Map<String, String>): QqBotHttpResponse
 
+    fun putImage(url: String, bytes: ByteArray, mime: String): QqBotHttpResponse =
+        throw UnsupportedOperationException("不支持 QQ 图片素材上传")
+
     /** 分片上传：把分片字节 PUT 到预签名 URL。 */
     fun putBytes(url: String, bytes: ByteArray): QqBotHttpResponse
 
@@ -743,6 +839,7 @@ internal interface QqBotHttpTransport {
 internal data class QqBotHttpResponse(
     val statusCode: Int,
     val body: String,
+    val etag: String? = null,
 )
 
 internal class QqBotJdkHttpTransport(
@@ -781,6 +878,14 @@ internal class QqBotJdkHttpTransport(
         return send(request)
     }
 
+    override fun putImage(url: String, bytes: ByteArray, mime: String): QqBotHttpResponse = send(
+        HttpRequest.newBuilder(URI.create(url))
+            .timeout(qqBotUploadPartTimeout(bytes.size.toLong()))
+            .header("Content-Type", mime)
+            .PUT(HttpRequest.BodyPublishers.ofByteArray(bytes))
+            .build(),
+    )
+
     override fun putBytes(url: String, bytes: ByteArray): QqBotHttpResponse {
         return putBytesWithTimeout(url, bytes, qqBotUploadPartTimeout(bytes.size.toLong()))
     }
@@ -810,6 +915,7 @@ internal class QqBotJdkHttpTransport(
         return QqBotHttpResponse(
             statusCode = response.statusCode(),
             body = response.body().orEmpty(),
+            etag = response.headers().firstValue("ETag").orElse(null),
         )
     }
 }

@@ -44,6 +44,15 @@ internal class QqBotReplySeqKeeper(
         incomingExpirations[key] = receivedAt + duration
     }
 
+    /** 降级可能拆出多条，不能在明知配额不足时只发送其中几张图片。实际发送仍逐条预约。 */
+    @Synchronized
+    fun checkFallback(accountId: String, target: TargetAddress, replyId: String?, count: Int) {
+        if (replyId.isNullOrBlank()) return
+        val key = Key(accountId.trim(), target.stableValue(), replyId.trim())
+        val remaining = states[key]?.remaining ?: if (target.kind == TargetKind.GROUP) 5 else 4
+        if (remaining < count) throw QqBotPassiveReplyException("普通消息降级需要 $count 条，剩余回复次数不足")
+    }
+
     /** 紧邻实际发送时预约，不为尚未发送的后续批次提前消耗配额。 */
     @Synchronized
     fun reserve(accountId: String, target: TargetAddress, item: QqBotSendPlanItem): Reservation {

@@ -31,7 +31,12 @@ internal class QqBotWebSocketGateway(
     private val heartbeatScheduler: QqBotHeartbeatScheduler = ExecutorQqBotHeartbeatScheduler(),
     private val reconnectScheduler: QqBotReconnectScheduler = ExecutorQqBotReconnectScheduler(),
     private val nowNanos: () -> Long = System::nanoTime,
+    dataStore: top.colter.dynamic.core.config.PluginDataStore? = null,
 ) : QqBotGateway {
+    override val markdownMedia: QqBotMarkdownMediaStore by lazy {
+        QqBotMarkdownMediaStore(config.appId, dataStore, openApiClient::uploadMarkdownImage, openApiClient::deleteMarkdownImage)
+    }
+
     private val lifecycleLock = Any()
 
     @Volatile

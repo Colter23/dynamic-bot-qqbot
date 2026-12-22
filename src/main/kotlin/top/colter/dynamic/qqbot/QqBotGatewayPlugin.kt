@@ -3,6 +3,8 @@ package top.colter.dynamic.qqbot
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -12,6 +14,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import top.colter.dynamic.core.config.ConfigApplyResult
 import top.colter.dynamic.core.config.ConfigurablePlugin
+import top.colter.dynamic.core.config.PluginDataStore
 import top.colter.dynamic.core.config.loadOrCreate
 import top.colter.dynamic.core.data.IncomingMessage
 import top.colter.dynamic.core.data.IncomingMessageReference
@@ -23,6 +26,10 @@ import top.colter.dynamic.core.data.PlatformId
 import top.colter.dynamic.core.data.TargetAddress
 import top.colter.dynamic.core.data.TargetKind
 import top.colter.dynamic.core.plugin.AccountRoutedMessageSinkPlugin
+import top.colter.dynamic.core.plugin.MessageFormatDescriptor
+import top.colter.dynamic.core.plugin.MessageFormatPreviewMode
+import top.colter.dynamic.core.plugin.MessageFormatProvider
+import top.colter.dynamic.core.plugin.MessageFormatSnippet
 import top.colter.dynamic.core.plugin.IncomingMessagePublishRequest
 import top.colter.dynamic.core.plugin.IncomingMessagePublisher
 import top.colter.dynamic.core.plugin.MessageRecallRequest
@@ -59,6 +66,7 @@ internal const val QQBOT_PLUGIN_ID: String = "qqbot-gateway"
 
 public class QqBotGatewayPlugin :
     AccountRoutedMessageSinkPlugin,
+    MessageFormatProvider,
     MessageSinkMediaDeliveryAdvisor,
     ConfigurablePlugin<QqBotConfig>,
     QuotedMessageContentProvider {
@@ -74,9 +82,11 @@ public class QqBotGatewayPlugin :
     private val retryReplySeqKeeper = QqBotReplySeqKeeper()
     private val messageIndexKeeper = QqBotMessageIndexKeeper()
     private val mentionAllQuota = QqBotMentionAllQuota()
+    private val markdownPolicy = QqBotMarkdownPolicy()
     private val groupInfoRateLimiter = QqBotIntervalRateLimiter(GROUP_INFO_REQUEST_INTERVAL_MILLIS)
     private val userInfoRateLimiter = QqBotIntervalRateLimiter(USER_INFO_REQUEST_INTERVAL_MILLIS)
     private var targetLedger: QqBotTargetLedger? = null
+    private var dataStore: PluginDataStore? = null
 
     override val configId: String
         get() = pluginId
@@ -88,6 +98,27 @@ public class QqBotGatewayPlugin :
     override val transportId: String = "qqbot"
     override val transportName: String = "QQ 官方机器人"
     override val supportedMessageFeatures: Set<MessageSinkFeature> = emptySet()
+    override val providedMessageFormats: List<MessageFormatDescriptor>
+        get() = listOf(if (config.messageFormat == QqBotMessageFormat.SMART_MARKDOWN) smartFormat else explicitFormat)
+    private val explicitFormat =
+        MessageFormatDescriptor(
+            id = "markdown", label = "QQ Markdown",
+            description = with(QqBotMarkdownRenderer.buttonLimits) {
+                "群聊和单聊支持图文混排。自定义按钮需单独开通，每个标签最多 $maxLabelCodePoints 个字符，每条消息最多 $maxButtons 个按钮。"
+            },
+            buttonLimits = QqBotMarkdownRenderer.buttonLimits,
+            supportsVideo = false,
+            automaticRichText = false,
+            placeholder = "Markdown 正文或图片",
+            previewMode = MessageFormatPreviewMode.MARKDOWN,
+            allowMentionAll = true,
+            snippets = listOf(
+                MessageFormatSnippet("跳转按钮", "[[查看详情|{link}]]", "打开主链接或指定的 HTTP(S) 地址"),
+                MessageFormatSnippet("指令按钮", "[[帮助|cmd:/db help]]", "单聊直接发送指令，群聊填入输入框"),
+                MessageFormatSnippet("输入按钮", "[[搜索|input:关键词]]", "填入文字，等待用户确认"),
+            ),
+        )
+    private val smartFormat = explicitFormat.copy(automaticRichText = true)
     override val supportedTargetPlatforms: Set<PlatformId> = setOf(QQBOT_PLATFORM_ID)
     override val platformId: PlatformId = QQBOT_PLATFORM_ID
     override fun supports(message: IncomingMessage): Boolean = message.rawFormat == QQBOT_RAW_FORMAT
@@ -111,6 +142,7 @@ public class QqBotGatewayPlugin :
         pluginId = context.pluginId
         incomingMessagePublisher = context.incomingMessagePublisher
         pluginScope = context.scope
+        dataStore = context.dataStore
         config = context.configService.loadOrCreate(pluginId, QqBotConfigForm.migrations) { QqBotConfig() }
         QqBotConfigForm.validate(config)
         targetLedger = runCatching {
@@ -130,7 +162,7 @@ public class QqBotGatewayPlugin :
             return
         }
 
-        val nextGateway = createQqBotGateway(config)
+        val nextGateway = createQqBotGateway(config, dataStore)
         startIncomingScope()
         // 连接建立过程中服务端已经可能推送事件；先进入接收状态，避免丢掉首条消息。
         gateway = nextGateway
@@ -203,7 +235,7 @@ public class QqBotGatewayPlugin :
         }
 
         val target = QqBotTarget.fromAddress(request.target)
-        // 平台限制：群聊 @全体成员 每群每自然日 1 次，且只有文本消息支持；
+        // 平台限制：群聊 @全体成员 每群每自然日 1 次，仅文本和 Markdown 支持；
         // 先占配额，同群当天后续推送直接降级为纯文本，避免发送必然被拒的请求。
         val mentionAllAllowed = reserveMentionAll(request, target)
         // 引用展示需要消息自身事件里的 msg_idx，主项目只给得出被动回复用的 d.id，故先补引用
@@ -213,6 +245,7 @@ public class QqBotGatewayPlugin :
                 batches = request.batches,
                 replyToMessageId = request.replyToMessageId,
                 mentionAllAllowed = mentionAllAllowed,
+                smartMarkdown = config.messageFormat == QqBotMessageFormat.SMART_MARKDOWN,
             ),
         )
         return when (target) {
@@ -747,42 +780,47 @@ public class QqBotGatewayPlugin :
         send: suspend (QqBotSendPlanItem) -> QqBotSendReceipt,
     ): MessageSendResult {
         val receipts = mutableListOf<QqBotSendReceipt>()
-        plan.forEach { item ->
-            val receipt = runCatching { sendWithMentionAllFallback(accountId, target, item, send) }
-                .getOrElse { error ->
-                    if (error is CancellationException) throw error
-                    return if (receipts.isNotEmpty()) {
-                        MessageSendResult.partiallySent(
-                            receipts = receipts.map { receipt ->
-                                MessageSendResult.receiptWithPlatformReference(
-                                    sinkMessageId = receipt.messageId,
-                                    platformReferenceId = receipt.platformReferenceId,
-                                    sinkRouteId = routeId,
-                                    sinkAccountId = accountId,
-                                    sinkTransportId = transportId,
-                                )
-                            },
-                            reason = error.sendOutcomeDescription(failureLabel),
-                            routeFailure = error.isRouteFailure(),
-                        )
-                    } else if (error.isSendOutcomeUnknown()) {
-                        // 超时/连接中断等状态未知场景：服务器可能已收到消息，按未知上报避免重复推送
-                        MessageSendResult.uncertain(
-                            reason = error.sendOutcomeDescription(failureLabel),
+        try {
+            for (item in plan) {
+                val candidate = (item as? QqBotSendPlanItem.Text)?.markdown
+                if (candidate == null) {
+                    receipts += sendWithMentionAllFallback(accountId, target, item, send)
+                    continue
+                }
+                sendMarkdownOrFallback(accountId, target, item, candidate, send, receipts)
+            }
+        } catch (error: Throwable) {
+            if (error is CancellationException) throw error
+            return if (receipts.isNotEmpty()) {
+                MessageSendResult.partiallySent(
+                    receipts = receipts.map { receipt ->
+                        MessageSendResult.receiptWithPlatformReference(
+                            sinkMessageId = receipt.messageId,
+                            platformReferenceId = receipt.platformReferenceId,
                             sinkRouteId = routeId,
                             sinkAccountId = accountId,
                             sinkTransportId = transportId,
                         )
-                    } else {
-                        val retryable = error.retryableForDelivery()
-                        MessageSendResult.failed(
-                            reason = error.sendOutcomeDescription(failureLabel),
-                            retryable = retryable,
-                            routeFailure = error.isRouteFailure(),
-                        )
-                    }
-                }
-            receipts += receipt
+                    },
+                    reason = error.sendOutcomeDescription(failureLabel),
+                    routeFailure = error.isRouteFailure(),
+                )
+            } else if (error.isSendOutcomeUnknown()) {
+                // 超时/连接中断等状态未知场景：服务器可能已收到消息，按未知上报避免重复推送
+                MessageSendResult.uncertain(
+                    reason = error.sendOutcomeDescription(failureLabel),
+                    sinkRouteId = routeId,
+                    sinkAccountId = accountId,
+                    sinkTransportId = transportId,
+                )
+            } else {
+                val retryable = error.retryableForDelivery()
+                MessageSendResult.failed(
+                    reason = error.sendOutcomeDescription(failureLabel),
+                    retryable = retryable,
+                    routeFailure = error.isRouteFailure(),
+                )
+            }
         }
         return MessageSendResult.sent(
             receipts.map { receipt ->
@@ -815,12 +853,95 @@ public class QqBotGatewayPlugin :
             val fallbackItem = item.withoutMentionAllSyntax() ?: throw error
             if (!error.isMentionAllRejection()) throw error
             // 与主项目重试同一套规则：重发必须换 msg_seq，否则可能被 msg_id+msg_seq 去重拒绝
-            logger.warn {
-                "QQ 官方机器人 @全体成员被平台拒绝，已降级为纯文本重发：${error.message.orEmpty()}"
+            if (markdownPolicy.warnOnce(accountId, "mention")) {
+                logger.warn { "QQ @全体被拒绝，改用普通文字：业务码=" + (error as QqBotOpenApiException).code }
             }
             sendWithPassiveReply(accountId, target, fallbackItem, send)
         }
     }
+
+    /** 按批次单向移除能力。按钮、@全体、Markdown 各至多降级一次，不重放已发出的批次。 */
+    private suspend fun sendMarkdownOrFallback(
+        accountId: String,
+        target: TargetAddress,
+        item: QqBotSendPlanItem.Text,
+        original: MarkdownCandidate,
+        send: suspend (QqBotSendPlanItem) -> QqBotSendReceipt,
+        receipts: MutableList<QqBotSendReceipt>,
+    ) {
+        var candidate = original
+        var lease: QqBotMarkdownMediaStore.Lease? = null
+        val images = mutableMapOf<java.nio.file.Path, String>()
+        try {
+            while (markdownPolicy.allowed(accountId, QqBotMarkdownPolicy.Capability.MARKDOWN)) {
+                if (candidate.keyboard != null && !markdownPolicy.allowed(accountId, QqBotMarkdownPolicy.Capability.KEYBOARD)) {
+                    candidate = candidate.copy(keyboard = null)
+                }
+                val content = try {
+                    withContext(Dispatchers.IO) {
+                        QqBotMarkdownRenderer.render(candidate) { path ->
+                            images.getOrPut(path) {
+                                val active = lease ?: checkNotNull(gateway.markdownMedia).Lease().also { lease = it }
+                                active.image(path)
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (e is QqBotOpenApiException && e.isRateLimited()) throw e
+                    if (markdownPolicy.warnOnce(accountId, "prepare")) {
+                        logger.warn { "QQ Markdown 素材准备失败，改用普通消息：类型=" + e.javaClass.simpleName }
+                    }
+                    break
+                }
+                val prepared = item.copy(request = item.request.copy(content = content, keyboard = candidate.keyboard), markdown = null)
+                try {
+                    receipts += sendWithPassiveReply(accountId, target, prepared, send)
+                    logger.debug { "QQ Markdown 发送成功：按钮=" + when {
+                        candidate.keyboard != null -> "已发送"
+                        original.keyboard != null -> "转文字"
+                        else -> "无"
+                    } }
+                    return
+                } catch (e: QqBotOpenApiException) {
+                    if (e.outcomeUnknown || e.statusCode !in 400..499 || e.isRateLimited()) throw e
+                    val code = e.code ?: throw e
+                    val action = when {
+                        candidate.mentionAll && QQBOT_MENTION_ALL_SYNTAX in content && e.isMentionAllRejection() -> {
+                            candidate = candidate.copy(mentionAll = false)
+                            "@全体转文字"
+                        }
+                        candidate.keyboard != null && code in KEYBOARD_REJECTIONS -> {
+                            candidate = candidate.copy(keyboard = null)
+                            "按钮转文字"
+                        }
+                        code in MARKDOWN_REJECTIONS -> {
+                            if (code == "40035009" || code == "40035010") lease?.invalidate()
+                            "改用普通消息"
+                        }
+                        else -> throw e
+                    }
+                    if (markdownPolicy.rejected(accountId, code)) {
+                        logger.warn { "QQ Markdown 被拒绝：业务码=$code，$action" }
+                    }
+                    if (code in MARKDOWN_REJECTIONS) break
+                }
+            }
+        } finally {
+            lease?.close()
+        }
+        retryReplySeqKeeper.checkFallback(accountId, target, item.request.replyToMessageId, original.ordinary.size)
+        for (ordinary in original.ordinary) {
+            val part = if (candidate.mentionAll) ordinary else ordinary.withoutMentionAllSyntax() ?: ordinary
+            val fallback = part.withRequest(part.request.copy(referenceMessageId = item.request.referenceMessageId))
+            receipts += sendWithMentionAllFallback(accountId, target, fallback, send)
+        }
+        logger.debug { "QQ Markdown 已降级为普通消息：条数=" + original.ordinary.size }
+    }
+
+    private fun QqBotOpenApiException.isRateLimited(): Boolean =
+        statusCode == HTTP_TOO_MANY_REQUESTS || code == "40034100" || code?.toIntOrNull() in MESSAGE_RATE_LIMIT_CODE_RANGE
 
     private suspend fun sendWithPassiveReply(
         accountId: String,
@@ -849,7 +970,7 @@ public class QqBotGatewayPlugin :
 
     private fun Throwable.isMentionAllRejection(): Boolean {
         val api = this as? QqBotOpenApiException ?: return false
-        if (api.outcomeUnknown) return false
+        if (api.outcomeUnknown || api.isRateLimited()) return false
         return api.statusCode in 400..499 && api.code in setOf("304019", "1100304")
     }
 
@@ -941,8 +1062,15 @@ private fun String.sha256Hex(): String {
     return digest.joinToString("") { byte -> "%02x".format(byte) }
 }
 
-internal fun createQqBotGateway(config: QqBotConfig): QqBotGateway {
-    return QqBotWebSocketGateway(config)
+private val KEYBOARD_REJECTIONS = setOf("304037", "304038", "304039", "304040", "305007", "40034029")
+private val MARKDOWN_REJECTIONS = setOf(
+    "40034008", "40034009", "40034010", "40034011",
+    "50037", "50041", "50042", "50055", "50056", "304010", "304036", "40034124", "40034127", "40035009", "40035010",
+    "40035002", "40035003", "40035004", "40035005", "40035006",
+)
+
+internal fun createQqBotGateway(config: QqBotConfig, dataStore: PluginDataStore? = null): QqBotGateway {
+    return QqBotWebSocketGateway(config, dataStore = dataStore)
 }
 
 /** 调试级日志中入站文本的截断长度，避免日志被超长消息刷屏。 */

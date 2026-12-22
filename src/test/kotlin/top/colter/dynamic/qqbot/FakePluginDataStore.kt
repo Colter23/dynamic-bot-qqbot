@@ -64,6 +64,8 @@ internal class FakePluginDataStore : PluginDataStore {
     /** 模拟真实存储的序列化往返：返回与入参不共享状态的新实例。 */
     @Suppress("UNCHECKED_CAST")
     private fun <T : Any> snapshot(value: T): T {
+        if (value is MarkdownIndex) return Json.decodeFromString(MarkdownIndex.serializer(),
+            Json.encodeToString(MarkdownIndex.serializer(), value)) as T
         if (value !is QqBotTargetLedgerState) return value
         val encoded = Json.encodeToString(QqBotTargetLedgerState.serializer(), value)
         return Json.decodeFromString(QqBotTargetLedgerState.serializer(), encoded) as T

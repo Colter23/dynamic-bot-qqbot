@@ -35,6 +35,19 @@ internal data class QqBotSendRequest(
      * 引用展示需要的是消息自身事件 `message_scene.ext` 里的 `msg_idx`。
      */
     val referenceMessageId: String? = null,
+    val keyboard: QqBotKeyboard? = null,
+)
+
+internal data class QqBotKeyboard(val rows: List<QqBotKeyboardRow>)
+internal data class QqBotKeyboardRow(val buttons: List<QqBotKeyboardButton>)
+internal data class QqBotKeyboardButton(
+    val id: String,
+    val label: String,
+    val style: Int,
+    val actionType: Int,
+    val data: String,
+    val enter: Boolean = false,
+    val reply: Boolean = false,
 )
 
 /** 从入站事件中提取目标及事件自带的资料。群成员资料不能作为群资料。 */
@@ -94,6 +107,7 @@ internal sealed interface QqBotSendPlanItem {
 
     data class Text(
         override val request: QqBotSendRequest,
+        val markdown: MarkdownCandidate? = null,
     ) : QqBotSendPlanItem
 
     data class Media(
@@ -149,6 +163,7 @@ internal object QqBotMessageMapper {
         batches: List<MessageBatch>,
         replyToMessageId: String? = null,
         mentionAllAllowed: Boolean = false,
+        smartMarkdown: Boolean = false,
     ): List<QqBotSendPlanItem> {
         val normalizedReplyTo = replyToMessageId?.trim()?.takeIf { it.isNotBlank() }
             ?: batches.firstReplyMessageId()
@@ -172,6 +187,8 @@ internal object QqBotMessageMapper {
         }
 
         batches.forEach { batch ->
+            val start = items.size
+            val canMention = mentionAllAllowed && !mentionAllEmitted
             // 一次预扫描同时拿到媒体候选与"该批次最终是否会发成富媒体消息"：
             // 富媒体消息（msg_type=7）不支持 @全体成员，标签必须抽成独立的文本消息。
             val contentItems = batch.content.map { content -> content to content.toMediaCandidate() }
@@ -243,6 +260,17 @@ internal object QqBotMessageMapper {
                 // 独立文本消息，接在该批次之后；平台只允许文本/markdown 消息承载 @全体成员
                 items += QqBotSendPlanItem.Text(
                     nextRequest(content = QQBOT_MENTION_ALL_SYNTAX, msgType = QQBOT_TEXT_MSG_TYPE),
+                )
+            }
+            if (items.size > start && (batch.format == "markdown" || smartMarkdown && batch.format == null) &&
+                QqBotMarkdownRenderer.supports(batch)
+            ) {
+                val ordinary = items.subList(start, items.size).toList()
+                items.subList(start, items.size).clear()
+                val candidate = MarkdownCandidate(batch, ordinary, canMention)
+                items += QqBotSendPlanItem.Text(
+                    ordinary.first().request.copy(msgType = QQBOT_MARKDOWN_MSG_TYPE, content = "", keyboard = candidate.keyboard),
+                    candidate,
                 )
             }
         }

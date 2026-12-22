@@ -5,6 +5,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
@@ -14,6 +15,38 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class QqBotOpenApiClientTest {
+    @Test
+    fun markdownKeyboardUsesQQMessageShape() {
+        val transport = FakeQqBotHttpTransport(postResponses = ArrayDeque(listOf(
+            QqBotHttpResponse(200, """{"access_token":"token-a","expires_in":7200}"""),
+            QqBotHttpResponse(200, """{"id":"group-id"}"""),
+            QqBotHttpResponse(200, """{"id":"user-id"}"""),
+        )))
+        val client = QqBotOpenApiClient(QqBotConfig(appId = "app-id", appSecret = "secret"), transport)
+        val request = QqBotSendRequest(
+            content = "## 标题", msgType = QQBOT_MARKDOWN_MSG_TYPE,
+            keyboard = QqBotKeyboard(listOf(QqBotKeyboardRow(listOf(
+                QqBotKeyboardButton("open", "打开", 1, 0, "https://example.org"),
+                QqBotKeyboardButton("cmd", "帮助", 0, 2, "/db help", enter = true),
+                QqBotKeyboardButton("input", "搜索", 0, 2, "/db search "),
+            )))),
+        )
+        for (scope in listOf(QqBotOpenApiScope.Group("group-openid"), QqBotOpenApiScope.User("user-openid"))) {
+            client.sendMessage(scope, request)
+            val body = Json.parseToJsonElement(transport.posts.last().body).jsonObject
+            assertEquals(2, body.getValue("msg_type").jsonPrimitive.int)
+            assertEquals("## 标题", body.getValue("markdown").jsonObject.getValue("content").jsonPrimitive.content)
+            val rows = body.getValue("keyboard").jsonObject.getValue("content").jsonObject.getValue("rows").jsonArray
+            val actions = rows.single().jsonObject.getValue("buttons").jsonArray.map { it.jsonObject.getValue("action").jsonObject }
+            assertEquals(3, actions.size)
+            assertEquals("https://example.org", actions[0].getValue("data").jsonPrimitive.content)
+            assertEquals(null, actions[0]["enter"])
+            assertEquals((scope is QqBotOpenApiScope.User).toString(), actions[1].getValue("enter").jsonPrimitive.content)
+            assertEquals("false", actions[2].getValue("enter").jsonPrimitive.content)
+            assertEquals("/db search ", actions[2].getValue("data").jsonPrimitive.content)
+        }
+    }
+
     @Test
     fun `访问令牌请求使用统一域名与官方应用凭据格式`() {
         val transport = FakeQqBotHttpTransport(
@@ -1011,6 +1044,12 @@ internal class FakeQqBotHttpTransport(
     override fun delete(url: String, headers: Map<String, String>): QqBotHttpResponse {
         deletes += RecordedDelete(url = url, headers = headers)
         return deleteResponses.removeFirst()
+    }
+
+    var imageMime: String? = null
+    override fun putImage(url: String, bytes: ByteArray, mime: String): QqBotHttpResponse {
+        imageMime = mime
+        return putBytes(url, bytes)
     }
 
     override fun putBytes(url: String, bytes: ByteArray): QqBotHttpResponse {

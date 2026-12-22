@@ -1,9 +1,12 @@
 package top.colter.dynamic.qqbot
 
+import top.colter.dynamic.core.config.ConfigFieldOption
 import top.colter.dynamic.core.config.ConfigFieldSpec
 import top.colter.dynamic.core.config.ConfigFieldType
 import top.colter.dynamic.core.config.ConfigFormSpec
 import top.colter.dynamic.core.config.ConfigMigration
+
+public enum class QqBotMessageFormat { NORMAL, SMART_MARKDOWN }
 
 public data class QqBotConfig(
     val enabled: Boolean = false,
@@ -11,6 +14,7 @@ public data class QqBotConfig(
     val appSecret: String = "",
     val reconnect: Boolean = true,
     val autoPublishIncoming: Boolean = true,
+    val messageFormat: QqBotMessageFormat = QqBotMessageFormat.NORMAL,
 )
 
 /**
@@ -90,6 +94,19 @@ public object QqBotConfigForm {
                 section = "基础配置",
                 description = "QQ 开放平台分配的机器人密钥，用于获取访问令牌。",
                 secret = true,
+                restartRequired = true,
+                restartTarget = "QQ 官方机器人插件",
+            ),
+            ConfigFieldSpec(
+                path = "messageFormat",
+                label = "消息格式",
+                type = ConfigFieldType.SELECT,
+                section = "基础配置",
+                options = listOf(
+                    ConfigFieldOption(QqBotMessageFormat.NORMAL.name, "普通消息"),
+                    ConfigFieldOption(QqBotMessageFormat.SMART_MARKDOWN.name, "智能 Markdown"),
+                ),
+                description = "智能模式用于图文混排、多图和富文本。单张图片、普通文字、音视频仍按普通消息发送。",
                 restartRequired = true,
                 restartTarget = "QQ 官方机器人插件",
             ),

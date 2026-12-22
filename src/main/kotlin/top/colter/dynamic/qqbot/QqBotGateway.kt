@@ -4,6 +4,8 @@ import top.colter.dynamic.core.data.MediaRef
 import top.colter.dynamic.core.plugin.MessageSinkRouteState
 
 internal interface QqBotGateway : AutoCloseable {
+    val markdownMedia: QqBotMarkdownMediaStore? get() = null
+
     suspend fun connect(onIncomingEvent: (QqBotIncomingEvent) -> Unit)
 
     suspend fun availableAccounts(): List<QqBotRuntimeAccount>

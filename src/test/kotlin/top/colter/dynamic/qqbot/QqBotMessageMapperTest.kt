@@ -13,10 +13,87 @@ import top.colter.dynamic.core.data.MediaKind
 import top.colter.dynamic.core.data.MediaRef
 import top.colter.dynamic.core.data.MessageBatch
 import top.colter.dynamic.core.data.MessageContent
+import top.colter.dynamic.core.data.MessageTextAction
+import top.colter.dynamic.core.data.MessageTextRun
+import top.colter.dynamic.core.data.MessageTextStyle
+import top.colter.dynamic.core.data.MessageButtonStyle
 import top.colter.dynamic.core.data.TargetKind
 import top.colter.dynamic.core.data.TargetAddress
 
 class QqBotMessageMapperTest {
+    @Test
+    fun 显式格式只作用于当前批次且音视频走原发送计划() {
+        val text = MessageBatch(listOf(MessageContent.Text("普通文字")))
+        val video = MessageBatch(listOf(MessageContent.Video("", MediaRef("https://example.com/a.mp4"))), "markdown")
+        val batches = listOf(text, text.copy(format = "markdown"), video, text)
+        val plan = QqBotMessageMapper.toSendPlan(batches)
+        assertEquals(listOf(0, 2, 7, 0), plan.map { it.request.msgType })
+        assertTrue(plan.all { it.request.keyboard == null })
+    }
+
+    @Test
+    fun 按钮跨文本片段编号且超限保留可读文字() {
+        val actions = (1..26).map { index ->
+            MessageContent.Text.formatted(listOf(MessageTextRun("操作$index", action = MessageTextAction.INPUT_TEXT, actionData = "值$index")))
+        }
+        fun plan(count: Int): QqBotSendPlanItem.Text = assertIs(QqBotMessageMapper.toSendPlan(
+            listOf(MessageBatch(actions.take(count), "markdown")),
+        ).single())
+        val valid = plan(25)
+        val rows = checkNotNull(valid.request.keyboard).rows
+        assertEquals(List(5) { 5 }, rows.map { it.buttons.size })
+        assertEquals(25, rows.flatMap { row -> row.buttons.map { it.id } }.distinct().size)
+        assertEquals("请选择操作", QqBotMarkdownRenderer.render(valid.markdown!!) { error("无需上传") })
+        val overflow = plan(26)
+        assertNull(overflow.request.keyboard)
+        assertTrue("操作26：值26" in QqBotMarkdownRenderer.render(overflow.markdown!!) { error("无需上传") })
+        val invalid = MessageBatch(listOf(MessageContent.Text("已编辑", (actions.first()).runs)), "markdown")
+        assertNull(QqBotMessageMapper.toSendPlan(listOf(invalid)).single().request.keyboard)
+    }
+
+    @Test
+    fun 格式声明的按钮限制与实际键盘一致且标签按码点计数() {
+        val format = QqBotGatewayPlugin().providedMessageFormats.single { it.id == "markdown" }
+        val limits = checkNotNull(format.buttonLimits)
+        assertEquals(25, limits.maxButtons)
+        assertEquals(5, limits.maxButtonsPerRow)
+        assertEquals(10, limits.maxLabelCodePoints)
+        fun keyboard(label: String): QqBotKeyboard? {
+            val runs = listOf("帮助", label).map {
+                MessageTextRun(it, action = MessageTextAction.INPUT_TEXT, actionData = "提示")
+            }
+            return QqBotMarkdownRenderer.keyboard(MessageBatch(listOf(MessageContent.Text.formatted(runs)), "markdown"))
+        }
+        val boundary = "\uD83D\uDE00".repeat(limits.maxLabelCodePoints)
+        assertEquals(2, keyboard(boundary)?.rows?.single()?.buttons?.size)
+        assertNull(keyboard(boundary + "字"))
+    }
+
+    @Test
+    fun explicitFormatButtonMapping() {
+        val batch = MessageBatch(listOf(
+            MessageContent.Text.formatted(listOf(
+                MessageTextRun("标题", MessageTextStyle.HEADING),
+                MessageTextRun("查看原文", action = MessageTextAction.OPEN_URL, url = "https://example.org/a", buttonStyle = MessageButtonStyle.PRIMARY),
+                MessageTextRun("打开帮助", action = MessageTextAction.SEND_COMMAND, actionData = "/db help"),
+                MessageTextRun("填入关键词", action = MessageTextAction.INPUT_TEXT, actionData = "本周直播表"),
+                MessageTextRun("动态正文 <qqbot-at-everyone />"),
+            )),
+            MessageContent.Image("", MediaRef("https://example.org/image.png")),
+        ), format = "markdown")
+
+        val item = assertIs<QqBotSendPlanItem.Text>(QqBotMessageMapper.toSendPlan(listOf(batch)).single())
+        assertEquals(QQBOT_MARKDOWN_MSG_TYPE, item.request.msgType)
+        assertEquals(3, item.request.keyboard?.rows?.sumOf { it.buttons.size })
+        assertEquals(0, item.request.keyboard?.rows?.first()?.buttons?.first()?.actionType)
+        assertEquals(2, item.request.keyboard?.rows?.first()?.buttons?.get(1)?.actionType)
+        val rendered = QqBotMarkdownRenderer.render(item.markdown!!) { error("no upload needed") }
+        assertEquals("## 标题", rendered.lineSequence().first())
+        assertFalse("查看原文" in rendered || "打开帮助" in rendered || "填入关键词" in rendered)
+        assertFalse(QQBOT_MENTION_ALL_SYNTAX in rendered)
+        assertEquals(4, item.request.keyboard?.rows?.first()?.buttons?.first()?.style)
+    }
+
     @Test
     fun `普通文字中的艾特标签按文本发送`() {
         val text = """直播表 <qqbot-at-everyone /> <qqbot-at-user id="member" /> <@another> 1 < 2"""

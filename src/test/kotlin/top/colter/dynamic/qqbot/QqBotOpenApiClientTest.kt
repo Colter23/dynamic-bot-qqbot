@@ -158,7 +158,11 @@ class QqBotOpenApiClientTest {
 
         assertEquals(401, error.statusCode)
         assertEquals("11243", error.code)
-        assertTrue(error.message.orEmpty().contains("token invalid"))
+        assertEquals("token invalid", error.apiMessage)
+        assertEquals(
+            "获取 QQ 官方机器人访问令牌失败：状态码=401 业务码=11243 消息=token invalid",
+            error.message,
+        )
     }
 
     @Test
@@ -367,7 +371,11 @@ class QqBotOpenApiClientTest {
             client.gatewayBotEndpoint()
         }
 
-        assertEquals("响应缺少 url", error.message)
+        assertEquals("响应缺少 url", error.apiMessage)
+        assertEquals(
+            "获取 QQ 官方机器人 WebSocket 接入点失败：状态码=200 消息=响应缺少 url",
+            error.message,
+        )
     }
 
     @Test

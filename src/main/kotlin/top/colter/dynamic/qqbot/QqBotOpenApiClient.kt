@@ -759,7 +759,7 @@ internal class QqBotOpenApiException(
     val action: String,
     val statusCode: Int,
     val code: String? = null,
-    override val message: String,
+    message: String,
     val body: String,
     val outcomeUnknownFlag: Boolean = false,
 ) : RuntimeException(
@@ -775,6 +775,7 @@ internal class QqBotOpenApiException(
         append(message)
     },
 ) {
+    val apiMessage: String = message
     /**
      * 该错误是否值得自动重试。
      *

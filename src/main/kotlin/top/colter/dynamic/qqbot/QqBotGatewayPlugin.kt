@@ -427,7 +427,7 @@ public class QqBotGatewayPlugin :
                     ),
                 )
                 logger.debug {
-                    "QQ 官方机器人入站消息已提交主项目：messageId=${incoming.messageId.ifBlank { "-" }} target=${incoming.target.stableValue()}"
+                    "QQ 官方机器人入站消息已提交主项目：messageId=${incoming.messageId.ifBlank { "-" }} target=${incoming.target.kind}:${incoming.target.externalId}"
                 }
             }.onFailure { error ->
                 if (error is CancellationException) throw error

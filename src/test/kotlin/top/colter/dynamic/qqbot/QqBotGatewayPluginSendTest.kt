@@ -586,7 +586,10 @@ class QqBotGatewayPluginSendTest {
         val failed = assertIs<MessageSendResult.Failed>(result)
         assertEquals(false, failed.retryable)
         assertFalse(failed.routeFailure)
-        assertEquals(true, failed.reason.contains("回复消息msg_id已过期"))
+        assertEquals(
+            "发送 QQ 官方机器人消息失败：状态码=400 业务码=40034005 消息=回复消息msg_id已过期",
+            failed.reason,
+        )
     }
 
     @Test

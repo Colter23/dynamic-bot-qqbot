@@ -78,7 +78,10 @@ internal object QqBotMarkdownRenderer {
         return if (buttons.isEmpty()) null else QqBotKeyboard(buttons.chunked(buttonLimits.maxButtonsPerRow).map(::QqBotKeyboardRow))
     }
 
-    fun render(candidate: MarkdownCandidate, localImage: (Path) -> String): String = buildString {
+    fun render(
+        candidate: MarkdownCandidate,
+        localImage: (Path) -> PreparedMarkdownImage,
+    ): String = buildString {
         var allowAll = candidate.mentionAll
         fun lineBreak() {
             if (isNotEmpty() && last() != '\n') append('\n')
@@ -104,12 +107,13 @@ internal object QqBotMarkdownRenderer {
                 }
                 is MessageContent.Image -> {
                     val source = checkNotNull(QqBotMessageMapper.toMediaResourceSource(QqBotMediaFileType.IMAGE, item.image.uri))
-                    val url = source.url?.let { checkNotNull(webUrl(it)) } ?: localImage(checkNotNull(source.localFile))
+                    val local = source.localFile?.let(localImage)
+                    val url = local?.url ?: checkNotNull(source.url?.let(::webUrl))
+                    // 同一路径可能已被重新绘制，补发时以实际上传的文件为准。
+                    val size = local?.size ?: MarkdownImageSize.from(item.image.width, item.image.height)
                     lineBreak()
                     append("![图片")
-                    val w = item.image.width
-                    val h = item.image.height
-                    if (w != null && h != null && w > 0 && h > 0) append(" #" + w + "px #" + h + "px")
+                    if (size != null) append(" #").append(size.width).append("px #").append(size.height).append("px")
                     append("](").append(url).append(')')
                     if (item.fallbackText.isNotBlank()) append('\n').append(escape(item.fallbackText))
                 }

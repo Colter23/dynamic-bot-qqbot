@@ -13,6 +13,8 @@ import top.colter.dynamic.core.tools.loggerFor
 private const val MAX_IMAGE_BYTES = 10 * 1024 * 1024
 private val logger = loggerFor<QqBotMarkdownMediaStore>()
 
+internal data class PreparedMarkdownImage(val url: String, val size: MarkdownImageSize?)
+
 internal class MarkdownImage(val bytes: ByteArray) {
     val format: String = when {
         bytes.size !in 12..MAX_IMAGE_BYTES -> error("QQ 素材图片大小无效")
@@ -67,10 +69,10 @@ internal class QqBotMarkdownMediaStore(
 
     inner class Lease : AutoCloseable {
         private val held = mutableSetOf<String>()
-        fun image(path: Path): String {
+        fun prepareImage(path: Path): PreparedMarkdownImage {
             require(Files.size(path) in 1..MAX_IMAGE_BYTES.toLong()) { "QQ 素材图片超过 10 MB" }
             val image = MarkdownImage(Files.newInputStream(path).use { it.readNBytes(MAX_IMAGE_BYTES + 1) })
-            return acquire(image, held)
+            return PreparedMarkdownImage(acquire(image, held), image.displaySize())
         }
 
         fun invalidate() {

@@ -23,6 +23,8 @@ import top.colter.dynamic.core.data.MessageTextRun
 import top.colter.dynamic.core.data.MessageTextStyle
 
 class QqBotMarkdownTest {
+    private fun QqBotMarkdownMediaStore.Lease.image(path: java.nio.file.Path): String = prepareImage(path).url
+
     private val image = MessageContent.Image("", MediaRef("https://example.com/a(1).png", width = 200, height = 100))
     private val png = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13)
 
@@ -46,6 +48,61 @@ class QqBotMarkdownTest {
         val rendered = QqBotMarkdownRenderer.render(MarkdownCandidate(batch, emptyList(), true)) { error("不应上传") }
         assertTrue(rendered.startsWith("## 测试 发布动态\n[查看](https://example.org/x%28a%29)\n![图片 #200px #100px](https://example.com/a%281%29.png)"))
         assertFalse("<qqbot-" in rendered || "**外部**" in rendered || "![图]" in rendered)
+    }
+
+    @Test
+    fun 图片按显示宽度等比缩放且无完整尺寸时不猜测比例() {
+        fun markup(width: Int?, height: Int?): String {
+            val photo = image.copy(image = image.image.copy(width = width, height = height))
+            val batch = MessageBatch(listOf(photo), "markdown")
+            return QqBotMarkdownRenderer.render(MarkdownCandidate(batch, emptyList(), false)) { error("远程图片不应下载") }
+                .substringBefore("](")
+        }
+        assertEquals("![图片 #600px #1067px", markup(1080, 1920))
+        assertEquals("![图片 #600px #338px", markup(1920, 1080))
+        assertEquals("![图片 #600px #1800px", markup(1080, 3240))
+        assertEquals("![图片 #200px #100px", markup(200, 100))
+        assertEquals("![图片 #600px #1px", markup(Int.MAX_VALUE, 1))
+        assertEquals("![图片 #600px #600px", markup(Int.MAX_VALUE, Int.MAX_VALUE))
+        assertEquals("![图片", markup(null, 1080))
+        assertEquals("![图片", markup(0, 1080))
+    }
+
+    @Test
+    fun GIF使用完整画布而不是局部首帧的尺寸() {
+        // 320 × 240 的逻辑画布，首帧只更新从 (5, 5) 开始的 16 × 16 区域。
+        val gif = java.util.HexFormat.of().parseHex(
+            "4749463839614001f000800000ff00000000ff21f904000a000000" +
+                "2c050005001000100000020e848fa9cbed0fa39cb4da8bb33e05003b",
+        )
+        val size = checkNotNull(MarkdownImage(gif).displaySize())
+        assertEquals(320, size.width)
+        assertEquals(240, size.height)
+        assertEquals(null, MarkdownImage(gif.copyOf(12)).displaySize())
+        val invalid = gif.copyOf().apply { fill(0, 6, 8) }
+        assertEquals(null, MarkdownImage(invalid).displaySize())
+    }
+
+    @Test
+    fun 旧素材可直接从不同编码的WebP头恢复宽高() {
+        // 三个图像块都表示 320 × 240，扩展和无损格式存储宽高减一。
+        fun header(tag: String, payload: ByteArray): MarkdownImage {
+            val padded = if (payload.size % 2 == 0) payload else payload + 0.toByte()
+            return MarkdownImage("RIFF".encodeToByteArray() + byteArrayOf((12 + padded.size).toByte(), 0, 0, 0) +
+                "WEBP$tag".encodeToByteArray() + byteArrayOf(payload.size.toByte(), 0, 0, 0) + padded)
+        }
+        val images = listOf(
+            header("VP8 ", byteArrayOf(0, 0, 0, -99, 1, 42, 64, 1, -16, 0)),
+            header("VP8L", byteArrayOf(47, 63, -63, 59, 0)),
+            header("VP8X", byteArrayOf(0, 0, 0, 0, 63, 1, 0, -17, 0, 0)),
+        )
+        for (photo in images) {
+            val size = checkNotNull(photo.displaySize())
+            assertEquals(320, size.width)
+            assertEquals(240, size.height)
+        }
+        assertEquals(null, header("VP8X", byteArrayOf(0)).displaySize())
+        assertEquals(null, MarkdownImage(png).displaySize())
     }
 
     @Test

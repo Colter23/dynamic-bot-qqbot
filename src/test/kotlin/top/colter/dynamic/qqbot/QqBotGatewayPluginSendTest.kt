@@ -1216,6 +1216,34 @@ class QqBotGatewayPluginSendTest {
     }
 
     @Test
+    fun 本地绘图首次上传与缓存命中均按原比例声明相同的尺寸() = runBlocking {
+        var uploads = 0
+        val store = QqBotMarkdownMediaStore("app-id", null, {
+            uploads++
+            MarkdownResource("id", "qqbot-media://image/v1/demo", 300)
+        }, { error("不应淘汰") })
+        val gateway = FakeGateway(markdownMedia = store)
+        val plugin = smartPlugin(gateway)
+        val file = Files.createTempFile("qqbot-draw-size", ".png")
+        try {
+            val picture = java.awt.image.BufferedImage(1080, 720, java.awt.image.BufferedImage.TYPE_INT_RGB)
+            javax.imageio.ImageIO.write(picture, "png", file.toFile())
+            val ref = MediaRef(file.toString(), MediaKind.IMAGE)
+            // 同一动态重新绘图后，历史消息仍可能携带旧版竖图的尺寸。
+            val stale = ref.copy(width = 720, height = 1080)
+            for (media in listOf(stale, ref, ref.copy(width = 1080, height = 720), stale)) {
+                val batch = MessageBatch(listOf(MessageContent.Image("", media)), "markdown")
+                val request = sendRequest(markdownTarget, listOf(batch))
+                assertIs<MessageSendResult.Sent>(plugin.sendMessage(request, markdownRoute))
+            }
+            assertEquals(1, uploads)
+            assertEquals(List(4) { "![图片 #600px #400px](qqbot-media://image/v1/demo)" }, gateway.sentRequests.map { it.content })
+        } finally {
+            Files.deleteIfExists(file)
+        }
+    }
+
+    @Test
     fun 上传前失败不占用被动回复次数() = runBlocking {
         val gateway = FakeGateway()
         val plugin = smartPlugin(gateway)
@@ -1305,6 +1333,7 @@ class QqBotGatewayPluginSendTest {
         private val avatar: MediaRef? = null,
         private val failFirstGroupSend: Throwable? = null,
         private val rejections: List<Throwable> = emptyList(),
+        override val markdownMedia: QqBotMarkdownMediaStore? = null,
     ) : QqBotGateway {
         val sendCalls: MutableList<String> = mutableListOf()
         val sentRequests: MutableList<QqBotSendRequest> = mutableListOf()

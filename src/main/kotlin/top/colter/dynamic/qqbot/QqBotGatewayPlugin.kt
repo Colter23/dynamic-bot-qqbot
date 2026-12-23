@@ -871,7 +871,7 @@ public class QqBotGatewayPlugin :
     ) {
         var candidate = original
         var lease: QqBotMarkdownMediaStore.Lease? = null
-        val images = mutableMapOf<java.nio.file.Path, String>()
+        val images = mutableMapOf<java.nio.file.Path, PreparedMarkdownImage>()
         try {
             while (markdownPolicy.allowed(accountId, QqBotMarkdownPolicy.Capability.MARKDOWN)) {
                 if (candidate.keyboard != null && !markdownPolicy.allowed(accountId, QqBotMarkdownPolicy.Capability.KEYBOARD)) {
@@ -882,7 +882,7 @@ public class QqBotGatewayPlugin :
                         QqBotMarkdownRenderer.render(candidate) { path ->
                             images.getOrPut(path) {
                                 val active = lease ?: checkNotNull(gateway.markdownMedia).Lease().also { lease = it }
-                                active.image(path)
+                                active.prepareImage(path)
                             }
                         }
                     }

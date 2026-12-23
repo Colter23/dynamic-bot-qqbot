@@ -1,6 +1,6 @@
 id: qqbot-gateway
 name: QQ 官方机器人插件
-version: 0.0.4
+version: 0.0.5
 mainClass: top.colter.dynamic.qqbot.QqBotGatewayPlugin
 apiVersion: 7.0.0
 description: QQ 官方机器人消息收发。

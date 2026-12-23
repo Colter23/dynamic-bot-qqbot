@@ -42,7 +42,8 @@ jobs:
         shell: bash
         run: |
           log="$RUNNER_TEMP/qqbot-build.log"
-          if ! ./gradlew --no-daemon --console=plain -PuseLocalCore=false test fatJar 2>&1 | tee "$log"; then
+          # A cached miss from before the Core release can outlive Maven Central propagation.
+          if ! ./gradlew --no-daemon --console=plain --refresh-dependencies -PuseLocalCore=false test fatJar 2>&1 | tee "$log"; then
             # Expose just the dependency or task name in the public check summary.
             dep=$(sed -nE 's/.*Could not (find|resolve|download) ([a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+:[a-zA-Z0-9_.+-]+).*/\2/p' "$log" | sed -n '1p')
             task=$(sed -nE 's/^> Task (:[a-zA-Z0-9:_-]+) FAILED.*/\1/p' "$log" | sed -n '1p')

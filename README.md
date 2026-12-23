@@ -45,13 +45,15 @@ QQ 官方机器人插件，用于让 dynamic-bot 通过 QQ 开放平台的官方
 
 ## 安装
 
-构建插件：
+推荐通过主程序 Web 后台的插件页面安装。手动安装时，请在 [Releases](https://github.com/Colter23/dynamic-bot-qqbot/releases) 中按主程序版本选择兼容的 `*-all.jar`。为兼容旧版主程序，`0.0.5` 不标记为 Latest。
+
+从源码构建时，首次运行需要联网下载依赖。发布前可关闭同级 Core 源码替换，使用 Maven Central 上的正式版本验证：
 
 ```powershell
-.\gradlew.bat fatJar --offline
+.\gradlew.bat -PuseLocalCore=false test fatJar
 ```
 
-把生成的 `*-all.jar` 放入主程序的 `plugins/` 目录，然后启动或重启 dynamic-bot，在后台启用插件。
+手动安装时，将下载或构建的 `*-all.jar` 放入主程序的 `plugins/` 目录，同一插件只保留一个版本。然后启动或重启 dynamic-bot，在后台启用插件。
 
 使用前需要先在 QQ 开放平台创建机器人，拿到 `AppID` 和 `AppSecret`，并把机器人拉进目标群（单聊则需用户添加机器人）。
 
